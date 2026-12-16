@@ -1,21 +1,36 @@
 """
-Page d'import Excel (s'affiche automatiquement dans le menu de Streamlit).
-Placer ce fichier dans un dossier 'pages' à côté de app.py.
-Installation : py -m pip install openpyxl
+Page d'import Excel (version sécurisée).
+Secrets requis : DB_URL et APP_PASSWORD
 """
 import pandas as pd
 import psycopg
 import streamlit as st
-
-# --- À adapter (même config que app.py) ---
 from psycopg.conninfo import conninfo_to_dict
+
+st.set_page_config(page_title="Importer", page_icon="📥", layout="wide")
+
+
+def verifier_acces():
+    """Demande le mot de passe d'accès (une seule fois par session)."""
+    if st.session_state.get("acces"):
+        return
+    st.title("🔒 Accès protégé")
+    mdp = st.text_input("Mot de passe d'accès", type="password")
+    if mdp and mdp == st.secrets["APP_PASSWORD"]:
+        st.session_state["acces"] = True
+        st.rerun()
+    elif mdp:
+        st.error("Mot de passe incorrect")
+    st.stop()
+
+
+verifier_acces()
 
 DB = conninfo_to_dict(st.secrets["DB_URL"])
 
 COL_MEMBRES = ["nom", "prenom", "email", "telephone", "role", "date_adhesion", "statut"]
 COL_COTIS = ["email", "annee", "montant_du", "montant_paye", "date_paiement"]
 
-st.set_page_config(page_title="Importer", page_icon="📥", layout="wide")
 st.title("📥 Importer les données d'une association")
 
 
@@ -36,7 +51,7 @@ def lire(feuilles, nom, colonnes):
     df.columns = [str(c).strip().lower() for c in df.columns]
     manquantes = [c for c in colonnes if c not in df.columns]
     if manquantes:
-        st.error(f"Feuille « {nom} » : colonnes manquantes → {', '.join(manquantes)}")
+        st.error(f"Feuille « {nom} » : colonnes manquantes : {', '.join(manquantes)}")
         st.stop()
     return df[colonnes].dropna(how="all")
 
