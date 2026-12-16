@@ -1,16 +1,33 @@
 """
-Dashboard BI pour associations.
-Installation : py -m pip install streamlit pandas "psycopg[binary]"
-Lancement    : py -m streamlit run app.py
+Dashboard BI pour associations (version sécurisée).
+Secrets requis : DB_URL et APP_PASSWORD
 """
 import pandas as pd
 import psycopg
 import streamlit as st
-
-# --- À adapter (même config que seed_data.py) ---
 from psycopg.conninfo import conninfo_to_dict
 
+st.set_page_config(page_title="Dashboard Associations", page_icon="📊", layout="wide")
+
+
+def verifier_acces():
+    """Demande le mot de passe d'accès (une seule fois par session)."""
+    if st.session_state.get("acces"):
+        return
+    st.title("🔒 Accès protégé")
+    mdp = st.text_input("Mot de passe d'accès", type="password")
+    if mdp and mdp == st.secrets["APP_PASSWORD"]:
+        st.session_state["acces"] = True
+        st.rerun()
+    elif mdp:
+        st.error("Mot de passe incorrect")
+    st.stop()
+
+
+verifier_acces()
+
 DB = conninfo_to_dict(st.secrets["DB_URL"])
+
 
 @st.cache_data(ttl=60)
 def query(sql, params=()):
@@ -25,6 +42,7 @@ assos = query("SELECT id_association, nom FROM association ORDER BY nom")
 if assos.empty:
     st.info("Aucune association pour l'instant. Va dans la page « Importer » pour ajouter tes données.")
     st.stop()
+
 nom = st.sidebar.selectbox("Association", assos["nom"])
 id_a = int(assos.loc[assos["nom"] == nom, "id_association"].iloc[0])
 
@@ -62,6 +80,7 @@ with g2:
                          SUM(c.montant_paye) AS payé, SUM(c.montant_du) AS dû
                   FROM cotisation c JOIN membre m USING (id_membre)
                   WHERE m.id_association=%s GROUP BY c.annee ORDER BY c.annee""", (id_a,))
+    df[["payé", "dû"]] = df[["payé", "dû"]].astype(float)
     st.bar_chart(df.set_index("annee"))
 
 # --- Événements & finances ---
@@ -73,7 +92,10 @@ with g3:
                   FROM evenement e LEFT JOIN participation p USING (id_evenement)
                   WHERE e.id_association=%s GROUP BY e.titre, e.date_evenement
                   ORDER BY e.date_evenement""", (id_a,))
-    st.bar_chart(df, x="titre", y="présents")
+    if df.empty:
+        st.caption("Aucun événement enregistré.")
+    else:
+        st.bar_chart(df, x="titre", y="présents")
 
 with g4:
     st.subheader("Solde mensuel (recettes - dépenses)")
@@ -81,7 +103,11 @@ with g4:
                          SUM(CASE WHEN type='recette' THEN montant ELSE -montant END) AS solde
                   FROM transaction_financiere WHERE id_association=%s
                   GROUP BY mois ORDER BY mois""", (id_a,))
-    st.line_chart(df, x="mois", y="solde")
+    if df.empty:
+        st.caption("Aucune transaction enregistrée.")
+    else:
+        df["solde"] = df["solde"].astype(float)
+        st.line_chart(df, x="mois", y="solde")
 
 # --- Impayés ---
 st.subheader("⚠️ Cotisations impayées")
@@ -90,4 +116,4 @@ df = query("""SELECT m.nom, m.prenom, m.email, c.annee,
               FROM cotisation c JOIN membre m USING (id_membre)
               WHERE m.id_association=%s AND c.montant_paye < c.montant_du AND m.statut='actif'
               ORDER BY c.annee DESC, reste_à_payer DESC""", (id_a,))
-st.dataframe(df, width="stretch", hide_index=True)
+st.dataframe(df, hide_index=True, width="stretch")
