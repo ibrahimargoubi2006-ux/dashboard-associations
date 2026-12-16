@@ -1,5 +1,5 @@
 """
-Dashboard BI pour associations - version décorée.
+App de Barhoum - dashboard BI pour associations.
 Secrets requis : DB_URL et APP_PASSWORD
 """
 import html
@@ -13,7 +13,7 @@ import psycopg
 import streamlit as st
 from psycopg.conninfo import conninfo_to_dict
 
-st.set_page_config(page_title="Dashboard Associations", page_icon="📊", layout="wide")
+st.set_page_config(page_title="App de Barhoum", page_icon="📊", layout="wide")
 
 # --- Palette ---
 BLEU, VERT, ORANGE, ROUGE, GRIS = "#4F46E5", "#10B981", "#F59E0B", "#EF4444", "#94A3B8"
@@ -54,7 +54,7 @@ st.markdown(CSS, unsafe_allow_html=True)
 def verifier_acces():
     if st.session_state.get("acces"):
         return
-    st.title("🔒 Accès protégé")
+    st.title("🔒 App de Barhoum")
     mdp = st.text_input("Mot de passe d'accès", type="password")
     if mdp and mdp == st.secrets["APP_PASSWORD"]:
         st.session_state["acces"] = True
@@ -124,14 +124,14 @@ if assos.empty:
     st.info("Aucune association pour l'instant. Va dans la page « Importer » pour ajouter tes données.")
     st.stop()
 
-st.sidebar.markdown("### 📊 Associations BI")
+st.sidebar.markdown("### 📊 App de Barhoum")
 nom = st.sidebar.selectbox("Association", assos["nom"])
 id_a = int(assos.loc[assos["nom"] == nom, "id_association"].iloc[0])
 st.sidebar.caption("Les données se rafraîchissent toutes les minutes.")
 
 st.markdown(
     f'<div class="banniere"><div class="b-titre">📊 {html.escape(nom)}</div>'
-    f'<div class="b-sous">Tableau de bord · mis à jour le {date.today():%d/%m/%Y}</div></div>',
+    f'<div class="b-sous">App de Barhoum · mis à jour le {date.today():%d/%m/%Y}</div></div>',
     unsafe_allow_html=True,
 )
 
