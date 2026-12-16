@@ -7,14 +7,14 @@ import psycopg
 import streamlit as st
 from psycopg.conninfo import conninfo_to_dict
 
-st.set_page_config(page_title="Importer", page_icon="📥", layout="wide")
+st.set_page_config(page_title="Importer · App de Barhoum", page_icon="📥", layout="wide")
 
 
 def verifier_acces():
     """Demande le mot de passe d'accès (une seule fois par session)."""
     if st.session_state.get("acces"):
         return
-    st.title("🔒 Accès protégé")
+    st.title("🔒 App de Barhoum")
     mdp = st.text_input("Mot de passe d'accès", type="password")
     if mdp and mdp == st.secrets["APP_PASSWORD"]:
         st.session_state["acces"] = True
