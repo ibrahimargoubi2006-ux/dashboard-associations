@@ -1,8 +1,10 @@
 """
-Page d'import Excel flexible (App de Barhoum).
-Accepte n'importe quel fichier Excel : seules les colonnes trouvées sont utilisées.
+Page d'import (App de Barhoum) : accepte les fichiers tels quels.
+Formats : .xlsx, .xlsm, .xls, .csv. Colonnes reconnues automatiquement.
 Secrets requis : DB_URL et APP_PASSWORD
 """
+import io
+import numbers
 import re
 import unicodedata
 from datetime import date
@@ -36,19 +38,24 @@ DB = conninfo_to_dict(st.secrets["DB_URL"])
 # --- HELPERS START ---
 CHAMPS = ["nom", "prenom", "email", "telephone", "role", "date_adhesion", "statut"]
 LIBELLES = {
-    "nom": "Nom (obligatoire)", "prenom": "Prénom", "email": "Email",
+    "nom": "Nom", "prenom": "Prénom", "email": "Email",
     "telephone": "Téléphone", "role": "Rôle",
     "date_adhesion": "Date d'adhésion", "statut": "Statut",
 }
 ALIAS = {
-    "nom": ["nom", "nomdefamille", "nomfamille", "lastname", "surname", "name", "famille"],
+    "nom": ["nom", "nomdefamille", "nomfamille", "lastname", "surname", "name", "famille",
+            "nomprenom", "nometprenom", "nomcomplet", "fullname", "membre", "adherent",
+            "participant", "etudiant"],
     "prenom": ["prenom", "prenoms", "firstname", "givenname"],
-    "email": ["email", "mail", "courriel", "adressemail", "adresseemail", "emailadresse"],
-    "telephone": ["telephone", "tel", "phone", "mobile", "gsm", "numtel", "numerotelephone", "numero"],
+    "email": ["email", "emailaddress", "mail", "courriel", "adressemail", "adresseemail", "emailadresse"],
+    "telephone": ["telephone", "tel", "phone", "mobile", "gsm", "portable", "numtel",
+                  "numerotelephone", "numerodetelephone", "numero", "contact"],
     "role": ["role", "poste", "fonction", "titre"],
-    "date_adhesion": ["dateadhesion", "datedadhesion", "adhesion", "dateinscription", "inscription", "date"],
-    "statut": ["statut", "status", "etat"],
+    "date_adhesion": ["dateadhesion", "datedadhesion", "adhesion", "dateinscription",
+                      "datedinscription", "inscription", "datedentree", "date"],
+    "statut": ["statut", "status", "etat", "situation"],
 }
+TOUS_ALIAS = {a for liste in ALIAS.values() for a in liste}
 COL_COTIS_OBLIGATOIRES = ["email", "annee", "montant_du"]
 COL_COTIS = ["email", "annee", "montant_du", "montant_paye", "date_paiement"]
 
@@ -91,7 +98,12 @@ def tel(x):
 def to_date(x):
     if pd.isna(x):
         return None
-    if isinstance(x, str):
+    if isinstance(x, numbers.Real) and not isinstance(x, bool):
+        # numéro de série Excel (ex. 46000)
+        if not 20000 < x < 80000:
+            return None
+        d = pd.Timestamp("1899-12-30") + pd.to_timedelta(float(x), unit="D")
+    elif isinstance(x, str):
         x = x.strip()
         iso = re.match(r"^\d{4}-\d{2}-\d{2}", x) is not None
         d = pd.to_datetime(x, errors="coerce", dayfirst=not iso)
@@ -111,6 +123,53 @@ def minuscule(e):
 
 def cle_nom(nom, prenom):
     return norm(nom or "") + "|" + norm(prenom or "")
+
+
+def lire_fichier(fichier):
+    """Lit un fichier Excel ou CSV : retourne {nom de feuille: tableau brut sans en-tête}."""
+    nom = fichier.name.lower()
+    if nom.endswith(".csv"):
+        brut = fichier.getvalue()
+        texte = None
+        for enc in ("utf-8-sig", "cp1252", "latin-1"):
+            try:
+                texte = brut.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        df = pd.read_csv(io.StringIO(texte), sep=None, engine="python", header=None, dtype=object)
+        return {"Feuille 1": df}
+    return pd.read_excel(fichier, sheet_name=None, header=None, dtype=object)
+
+
+def trouver_entete(brut):
+    """Cherche la ligne d'en-têtes (parmi les 15 premières lignes) : celle qui contient le plus de colonnes connues."""
+    meilleur, score_max = 0, -1
+    for i in range(min(15, len(brut))):
+        score = sum(1 for v in brut.iloc[i] if not pd.isna(v) and norm(v) in TOUS_ALIAS)
+        if score > score_max:
+            meilleur, score_max = i, score
+    return meilleur, max(score_max, 0)
+
+
+def preparer(brut):
+    """Retourne (tableau avec en-têtes, score) ou (None, 0) si la feuille est vide."""
+    brut = brut.dropna(how="all").dropna(axis=1, how="all").reset_index(drop=True)
+    if brut.empty:
+        return None, 0
+    i, score = trouver_entete(brut)
+    cols, vus = [], {}
+    for j, v in enumerate(brut.iloc[i]):
+        c = f"Colonne {j + 1}" if pd.isna(v) else str(v).strip()
+        if c in vus:
+            vus[c] += 1
+            c = f"{c} ({vus[c]})"
+        else:
+            vus[c] = 0
+        cols.append(c)
+    df = brut.iloc[i + 1:].copy()
+    df.columns = cols
+    return df.dropna(how="all"), score
 
 
 def nettoyer_membres(df, mapping):
@@ -135,8 +194,7 @@ def nettoyer_membres(df, mapping):
 
 
 st.title("📥 Importer les données d'une association")
-st.caption("Dépose n'importe quel fichier Excel : l'app reconnaît les colonnes toute seule. "
-           "Seul le nom est obligatoire.")
+st.caption("Dépose ton fichier tel quel (Excel ou CSV) : l'app reconnaît les colonnes toute seule.")
 
 # --- Choix de l'association ---
 with psycopg.connect(**DB) as conn, conn.cursor() as cur:
@@ -147,54 +205,52 @@ NOUVELLE = "➕ Nouvelle association"
 choix = st.selectbox("Association", [NOUVELLE] + list(existantes))
 nom_asso = st.text_input("Nom de la nouvelle association").strip() if choix == NOUVELLE else choix
 
-fichier = st.file_uploader("Fichier Excel (.xlsx)", type=["xlsx"])
+fichier = st.file_uploader("Fichier Excel ou CSV", type=["xlsx", "xlsm", "xls", "csv"])
 if not fichier or not nom_asso:
-    st.info("Choisis une association et dépose ton fichier Excel pour commencer.")
+    st.info("Choisis une association et dépose ton fichier pour commencer.")
     st.stop()
 
 try:
-    feuilles = pd.read_excel(fichier, sheet_name=None)
+    feuilles = lire_fichier(fichier)
+except ImportError:
+    st.error("Ce format ancien (.xls) n'est pas disponible ici. "
+             "Ouvre le fichier dans Excel et enregistre-le en .xlsx, puis réessaie.")
+    st.stop()
 except Exception:
-    st.error("Impossible de lire ce fichier. Vérifie que c'est bien un fichier Excel (.xlsx).")
+    st.error("Impossible de lire ce fichier. Vérifie que c'est bien un fichier Excel ou CSV.")
     st.stop()
 
-# --- Choix de la feuille des membres ---
-noms_feuilles = list(feuilles)
-defaut = noms_feuilles.index("Membres") if "Membres" in noms_feuilles else 0
-if len(noms_feuilles) > 1:
-    feuille = st.selectbox("Feuille contenant les membres", noms_feuilles, index=defaut)
-else:
-    feuille = noms_feuilles[0]
+# --- Choix automatique de la feuille des membres ---
+candidats = {}
+for nom_f, brut in feuilles.items():
+    if norm(nom_f) in ("cotisations", "lisezmoi"):
+        continue
+    df_f, score = preparer(brut)
+    if df_f is not None and len(df_f):
+        candidats[nom_f] = (df_f, score)
 
-df = feuilles[feuille].dropna(how="all").dropna(axis=1, how="all")
-if df.empty:
-    st.error("Cette feuille est vide.")
+if not candidats:
+    st.error("Ce fichier est vide.")
     st.stop()
-df.columns = [str(c).strip() for c in df.columns]
+
+feuille = max(candidats, key=lambda k: (candidats[k][1], len(candidats[k][0])))
+df = candidats[feuille][0]
+if len(feuilles) > 1:
+    st.caption(f"📄 Feuille utilisée : {feuille}")
+
+# --- Détection automatique des colonnes ---
 colonnes = list(df.columns)
-
-# --- Association des colonnes ---
-devine = deviner(colonnes)
-AUCUNE = "(aucune)"
-with st.expander("🔗 Associer les colonnes de ton fichier", expanded=not devine["nom"]):
-    st.caption("L'app a deviné les colonnes. Corrige si besoin.")
-    cols = st.columns(4)
-    mapping = {}
-    for i, champ in enumerate(CHAMPS):
-        options = [AUCUNE] + colonnes
-        idx = options.index(devine[champ]) if devine[champ] else 0
-        c = cols[i % 4].selectbox(LIBELLES[champ], options, index=idx,
-                                  key=f"map_{champ}_{fichier.name}_{feuille}")
-        mapping[champ] = None if c == AUCUNE else c
-
+mapping = deviner(colonnes)
 if not mapping["nom"]:
-    st.error("Choisis au moins la colonne qui contient les noms (dans « Associer les colonnes »).")
-    st.stop()
+    # aucune colonne « nom » reconnue : on prend la première colonne libre du fichier
+    utilisees = {c for c in mapping.values() if c}
+    libres = [c for c in colonnes if c not in utilisees]
+    mapping["nom"] = libres[0] if libres else colonnes[0]
 
-manquants = [LIBELLES[c].replace(" (obligatoire)", "") for c in CHAMPS if not mapping[c]]
+manquants = [LIBELLES[c] for c in CHAMPS if not mapping[c]]
 if manquants:
-    st.info("Colonnes non trouvées : " + ", ".join(manquants) + ". "
-            "Valeurs par défaut : rôle « membre », statut « actif », date d'adhésion = aujourd'hui.")
+    st.caption("ℹ️ Colonnes non trouvées : " + ", ".join(manquants) + ". "
+               "Valeurs par défaut : rôle « membre », statut « actif », date d'adhésion = aujourd'hui.")
 
 membres, nb_rejetes, nb_dates_defaut = nettoyer_membres(df, mapping)
 if membres.empty:
@@ -210,21 +266,23 @@ if nb_dates_defaut and mapping["date_adhesion"]:
 
 # --- Cotisations (facultatif) ---
 cotis = None
-if "Cotisations" in feuilles and feuille != "Cotisations":
-    c = feuilles["Cotisations"].dropna(how="all").copy()
-    c.columns = [str(x).strip().lower() for x in c.columns]
-    absentes = [x for x in COL_COTIS_OBLIGATOIRES if x not in c.columns]
-    if absentes:
-        st.warning("Feuille « Cotisations » ignorée : colonnes manquantes → " + ", ".join(absentes))
-    else:
-        for x in COL_COTIS:
-            if x not in c.columns:
-                c[x] = None
-        cotis = c[COL_COTIS].copy()
-        cotis["email"] = cotis["email"].map(txt).map(minuscule)
-        cotis = cotis.astype(object).where(cotis.notna(), None)
-        st.subheader(f"Aperçu : {len(cotis)} cotisations")
-        st.dataframe(cotis, hide_index=True, width="stretch")
+cle_cotis = next((k for k in feuilles if norm(k) == "cotisations"), None)
+if cle_cotis and cle_cotis != feuille:
+    c, _ = preparer(feuilles[cle_cotis])
+    if c is not None:
+        c.columns = [str(x).strip().lower() for x in c.columns]
+        absentes = [x for x in COL_COTIS_OBLIGATOIRES if x not in c.columns]
+        if absentes:
+            st.warning("Feuille « Cotisations » ignorée : colonnes manquantes → " + ", ".join(absentes))
+        else:
+            for x in COL_COTIS:
+                if x not in c.columns:
+                    c[x] = None
+            cotis = c[COL_COTIS].copy()
+            cotis["email"] = cotis["email"].map(txt).map(minuscule)
+            cotis = cotis.astype(object).where(cotis.notna(), None)
+            st.subheader(f"Aperçu : {len(cotis)} cotisations")
+            st.dataframe(cotis, hide_index=True, width="stretch")
 
 # --- Import ---
 if st.button("✅ Importer dans la base", type="primary"):
