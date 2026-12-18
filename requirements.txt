@@ -2,4 +2,5 @@ streamlit
 pandas
 openpyxl
 plotly
+anthropic
 psycopg[binary]
