@@ -4,6 +4,7 @@ Secret requis : APP_PASSWORD
 Les fichiers ne sont pas enregistrés : ils sont analysés en mémoire.
 """
 import io
+import itertools
 import numbers
 import re
 import unicodedata
@@ -73,6 +74,8 @@ HINT_ID = {"id", "n", "no", "num", "numero", "code", "tel", "telephone", "phone"
 HINT_MESURE = {"montant", "prix", "total", "ca", "revenu", "recette", "depense", "cout", "tarif",
                "paye", "solde", "amount", "price", "revenue", "cost", "salaire", "vente", "ventes",
                "somme", "honoraires", "facture", "benefice", "marge", "chiffre", "tnd", "dt"}
+MESURE_PRIORITAIRE = {"total", "montant", "revenu", "revenue", "recette", "ca", "chiffre", "amount",
+                      "somme", "facture", "honoraires", "benefice", "solde", "salaire"}
 TYPES_LIBELLES = {"nombre": "Nombre", "date": "Date", "categorie": "Catégorie",
                   "texte": "Texte libre", "identifiant": "Identifiant", "vide": "Vide"}
 MOTIF_DATE = re.compile(r"^\d{1,4}[/\-.]\d{1,2}[/\-.]\d{1,4}")
@@ -98,6 +101,15 @@ def fmt(x):
     if float(x).is_integer() or abs(x) >= 1000:
         return f"{x:,.0f}".replace(",", " ")
     return f"{x:,.2f}".replace(",", " ").replace(".", ",")
+
+
+def choisir_mesure(nums):
+    """Colonne de montant principale : total/montant d'abord, puis prix, puis la première colonne numérique."""
+    for tier in (MESURE_PRIORITAIRE, HINT_MESURE):
+        for c in nums:
+            if jetons(c) & tier:
+                return c
+    return nums[0] if nums else None
 
 
 def vers_nombre(v):
@@ -291,8 +303,11 @@ def style(fig, hauteur=320):
     return fig
 
 
+_compteur = itertools.count()
+
+
 def afficher(fig):
-    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False}, key=f"graphique_{next(_compteur)}")
 
 
 def section(titre):
@@ -315,6 +330,125 @@ def donut(serie):
                  color_discrete_sequence=PALETTE)
     fig.update_traces(textinfo="percent")
     return style(fig)
+
+
+# --- GRAPH START ---
+AGGS = {"Somme": "sum", "Moyenne": "mean", "Nombre de lignes": "count",
+        "Maximum": "max", "Minimum": "min", "Médiane": "median"}
+TYPES_G = ["Barres", "Courbe", "Anneau", "Nuage de points", "Histogramme"]
+PERIODES = ["Auto", "Jour", "Semaine", "Mois", "Année", "Jour de la semaine"]
+
+
+def cle_periode(s, periode, jours):
+    """Regroupe une colonne date par jour, semaine, mois... Retourne (clé, fonction d'étiquette, suffixe)."""
+    if periode == "Auto":
+        periode = "Jour" if jours <= 62 else ("Mois" if jours <= 365 * 3 else "Année")
+    if periode == "Jour":
+        return s.dt.normalize(), (lambda x: x.strftime("%d/%m/%Y")), "par jour"
+    if periode == "Semaine":
+        return s.dt.to_period("W").dt.start_time, (lambda x: f"sem. du {x:%d/%m}"), "par semaine"
+    if periode == "Année":
+        return s.dt.to_period("Y").dt.to_timestamp(), (lambda x: str(x.year)), "par année"
+    if periode == "Jour de la semaine":
+        return s.dt.dayofweek, (lambda x: JOURS[int(x)]), "par jour de la semaine"
+    return s.dt.to_period("M").dt.to_timestamp(), (lambda x: f"{MOIS[x.month - 1]} {x.year}"), "par mois"
+
+
+def construire_graphique(df, types, cfg):
+    """Construit le graphique choisi. Retourne (figure, titre, titre axe X, titre axe Y).
+    Lève ValueError si la combinaison de colonnes est impossible."""
+    t, x, y = cfg["type"], cfg["x"], cfg.get("y")
+    agg, coul = cfg.get("agg", "Somme"), cfg.get("couleur")
+    if x not in df.columns or (y and y not in df.columns) or (coul and coul not in df.columns):
+        raise ValueError("Une colonne choisie n'existe pas dans ce fichier.")
+    if coul == x:
+        coul = None
+
+    if t == "Histogramme":
+        if types.get(x) != "nombre":
+            raise ValueError("L'histogramme demande une colonne numérique (montant, âge, prix...).")
+        fig = px.histogram(df, x=x, nbins=int(cfg.get("classes", 20)), color=coul, color_discrete_sequence=PALETTE)
+        return fig, f"Distribution de {x}", x, "Nombre de lignes"
+
+    if t == "Nuage de points":
+        if types.get(x) != "nombre" or types.get(y) != "nombre":
+            raise ValueError("Le nuage de points demande deux colonnes numériques.")
+        d = df.dropna(subset=[x, y])
+        if d.empty:
+            raise ValueError("Aucune ligne n'a les deux valeurs.")
+        fig = px.scatter(d, x=x, y=y, color=coul, opacity=0.7, color_discrete_sequence=PALETTE)
+        return fig, f"{y} selon {x}", x, y
+
+    # Barres, courbe, anneau : on regroupe par X
+    d = df.dropna(subset=[x]).copy()
+    if d.empty:
+        raise ValueError("Cette colonne est vide.")
+    suffixe, naturel = "", True
+    if types.get(x) == "date":
+        jours = (d[x].max() - d[x].min()).days
+        cle, lib, suffixe = cle_periode(d[x], cfg.get("periode", "Auto"), jours)
+        d["_x"] = cle
+    elif types.get(x) == "nombre" and d[x].nunique() > 20:
+        d["_x"] = pd.cut(d[x], bins=10)
+        lib = lambda iv: f"{fmt(iv.left)} – {fmt(iv.right)}"
+        suffixe = "par tranche"
+    elif types.get(x) == "nombre":
+        d["_x"] = d[x]
+        lib = fmt
+    else:
+        d["_x"] = d[x].astype(str)
+        lib, naturel = str, False
+
+    cles = ["_x"] + ([coul] if coul and t != "Anneau" else [])
+    if y is None:
+        g = d.groupby(cles, observed=True).size().reset_index(name="valeur")
+        ylabel = "Nombre de lignes"
+    else:
+        g = d.groupby(cles, observed=True)[y].agg(AGGS[agg]).reset_index().rename(columns={y: "valeur"})
+        ylabel = f"Nombre de {y}" if agg == "Nombre de lignes" else f"{agg} de {y}"
+
+    if naturel:
+        ordre = sorted(g["_x"].unique())
+    else:
+        totaux = g.groupby("_x")["valeur"].sum().sort_values(ascending=False)
+        ordre = list(totaux.index[:int(cfg.get("top", 10))])
+        g = g[g["_x"].isin(ordre)]
+        if t == "Courbe":
+            ordre = sorted(ordre)
+    etiquettes = {k: lib(k) for k in ordre}
+    g = g.copy()
+    g["_label"] = g["_x"].map(etiquettes)
+    ordre_labels = [etiquettes[k] for k in ordre]
+
+    titre = f"{ylabel} par {x}" + (f" ({suffixe})" if suffixe else "")
+    if t == "Anneau":
+        g = g[g["valeur"] > 0]
+        if g.empty:
+            raise ValueError("Aucune valeur positive à afficher dans l'anneau.")
+        fig = px.pie(g, names="_label", values="valeur", hole=0.55, color_discrete_sequence=PALETTE)
+        fig.update_traces(textinfo="percent")
+        return fig, titre, None, None
+    if t == "Barres":
+        fig = px.bar(g, x="_label", y="valeur", color=coul, color_discrete_sequence=PALETTE,
+                     barmode="stack" if cfg.get("empile") else "group")
+    else:
+        fig = px.line(g, x="_label", y="valeur", color=coul, markers=True, color_discrete_sequence=PALETTE)
+    fig.update_xaxes(type="category", categoryorder="array", categoryarray=ordre_labels)
+    if coul:
+        titre += f", par {coul}"
+    return fig, titre, x, ylabel
+
+
+def graphique_perso(df, types, cfg):
+    """Retourne (figure stylée, titre) ou lève ValueError."""
+    fig, titre, xl, yl = construire_graphique(df, types, cfg)
+    fig = style(fig, 340)
+    if xl:
+        fig.update_xaxes(title=xl)
+    if yl:
+        fig.update_yaxes(title=yl)
+    return fig, titre
+# --- GRAPH END ---
 
 
 # --- Page d'accueil / dépôt du fichier ---
@@ -357,6 +491,11 @@ if len(feuilles) > 1:
 else:
     feuille = grande
 
+cle_fichier = f"{fichier.name}|{feuille}"
+if st.session_state.get("perso_fichier") != cle_fichier:
+    st.session_state["perso_fichier"] = cle_fichier
+    st.session_state["perso"] = []
+
 df_all, types = typer_feuille(feuilles[feuille])
 utiles = [c for c, t in types.items() if t != "vide"]
 df_all = df_all[utiles]
@@ -388,8 +527,7 @@ if df.empty:
     st.stop()
 
 # --- Choix automatique des colonnes importantes ---
-mesures = [c for c in nums if jetons(c) & HINT_MESURE] or nums
-mesure = mesures[0] if mesures else None
+mesure = choisir_mesure(nums)
 datecol = dates[0] if dates else None
 cat_barres = sorted([c for c in cats if 3 <= df_all[c].nunique() <= 15], key=lambda c: -df_all[c].nunique())
 cat1 = cat_barres[0] if cat_barres else next((c for c in cats if df_all[c].nunique() >= 2), None)
@@ -399,8 +537,9 @@ cat2 = cat_donuts[0] if cat_donuts else None
 
 banniere(f"Analyse automatique · {fichier.name} · {len(df):,} lignes · {len(utiles)} colonnes".replace(",", " "))
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(
-    ["📈 Vue d'ensemble", "🔍 Détail par colonne", "🔗 Relations", "🧹 Qualité des données", "📋 Données"])
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+    ["📈 Vue d'ensemble", "🔍 Détail par colonne", "🔗 Relations", "🧹 Qualité des données", "📋 Données",
+     "🎨 Mes graphiques"])
 
 # ============ Vue d'ensemble ============
 with tab1:
@@ -598,3 +737,82 @@ with tab5:
     st.caption(f"{len(aff)} ligne(s) affichée(s)")
     st.download_button("⬇️ Télécharger les données nettoyées (CSV)",
                        aff.to_csv(index=False).encode("utf-8-sig"), "donnees_nettoyees.csv", "text/csv")
+
+
+# ============ Mes graphiques ============
+with tab6:
+    st.caption("Compose ton propre graphique : choisis le type et les colonnes, il se met à jour tout seul.")
+    cfg = {}
+    a, b, c = st.columns(3)
+    cfg["type"] = a.selectbox("Type de graphique", TYPES_G, key="cg_type")
+    t_g = cfg["type"]
+
+    if t_g in ("Histogramme", "Nuage de points"):
+        options_x = nums or utiles
+        defaut_x = mesure or options_x[0]
+    else:
+        options_x = utiles
+        defaut_x = cat1 or datecol or utiles[0]
+    ix = options_x.index(defaut_x) if defaut_x in options_x else 0
+    cfg["x"] = b.selectbox("Colonne à analyser" if t_g == "Histogramme" else "Colonne X (regrouper par)"
+                           if t_g in ("Barres", "Courbe", "Anneau") else "Colonne X",
+                           options_x, index=ix, key=f"cg_x_{t_g}")
+
+    if t_g == "Nuage de points":
+        options_y = [c_ for c_ in nums if c_ != cfg["x"]] or nums
+        if options_y:
+            cfg["y"] = c.selectbox("Colonne Y", options_y, key="cg_y_nuage")
+    elif t_g in ("Barres", "Courbe", "Anneau"):
+        options_y = ["(nombre de lignes)"] + nums
+        iy = options_y.index(mesure) if mesure in options_y else 0
+        choix_y = c.selectbox("Valeur à mesurer", options_y, index=iy, key=f"cg_y_{t_g}")
+        cfg["y"] = None if choix_y == options_y[0] else choix_y
+
+    d1, d2, d3, d4 = st.columns(4)
+    if cfg.get("y") and t_g in ("Barres", "Courbe", "Anneau"):
+        cfg["agg"] = d1.selectbox("Calcul", list(AGGS), key=f"cg_agg_{t_g}")
+    if t_g != "Anneau" and cats:
+        choix_c = d2.selectbox("Couleur (facultatif)", ["(aucune)"] + [c_ for c_ in cats if c_ != cfg["x"]],
+                               key=f"cg_coul_{t_g}")
+        cfg["couleur"] = None if choix_c == "(aucune)" else choix_c
+    if t_g in ("Barres", "Courbe", "Anneau"):
+        if types.get(cfg["x"]) == "date":
+            cfg["periode"] = d3.selectbox("Regrouper par", PERIODES, key=f"cg_per_{t_g}")
+        else:
+            cfg["top"] = d3.slider("Nombre maximum de valeurs", 3, 30, 10, key=f"cg_top_{t_g}")
+    if t_g == "Histogramme":
+        cfg["classes"] = d3.slider("Nombre de barres", 5, 60, 20, key="cg_classes")
+    if t_g == "Barres" and cfg.get("couleur"):
+        cfg["empile"] = d4.checkbox("Barres empilées", key="cg_empile")
+
+    try:
+        fig, titre = graphique_perso(df, types, cfg)
+    except ValueError as e:
+        fig, titre = None, None
+        st.warning(str(e))
+    if fig is not None:
+        with st.container(border=True):
+            section(titre)
+            afficher(fig)
+        if st.button("➕ Garder ce graphique dans mon tableau", type="primary"):
+            st.session_state["perso"].append({**cfg, "titre": titre})
+            st.rerun()
+
+    st.divider()
+    perso = st.session_state.get("perso", [])
+    st.markdown("#### 📌 Mon tableau personnalisé")
+    if not perso:
+        st.caption("Aucun graphique gardé pour l'instant. Compose un graphique ci-dessus puis clique sur « Garder ».")
+    for i in range(0, len(perso), 2):
+        cols = st.columns(2)
+        for col, k in zip(cols, range(i, min(i + 2, len(perso)))):
+            with col, st.container(border=True):
+                try:
+                    fig_k, titre_k = graphique_perso(df, types, perso[k])
+                    section(perso[k]["titre"])
+                    afficher(fig_k)
+                except ValueError:
+                    st.caption("Ce graphique n'est plus possible avec les filtres ou le fichier actuels.")
+                if st.button("🗑️ Retirer", key=f"retirer_{k}"):
+                    perso.pop(k)
+                    st.rerun()
